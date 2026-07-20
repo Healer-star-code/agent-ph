@@ -1,5 +1,11 @@
 // API layer - talks to Super-King (pi) server via REST + SSE
-// Mirrors the web version's piApi.ts, adapted for React Native (react-native-sse).
+// Mirrors the web version's piApi.ts, adapted for React Native.
+//
+// Streaming strategy by platform:
+// - Web: browser's native EventSource (reliable, true streaming)
+// - Native (Android): Expo native module (OkHttp EventSource) - true streaming
+//   at the socket level, bypassing RN's broken XHR streaming.
+// - Native fallback: XHR-based polling (if native module not built)
 
 import { Platform } from 'react-native'
 import type {
@@ -7,13 +13,21 @@ import type {
   SkillInfo, PermissionRequest, QuestionInfo, MessageAttachment,
 } from '../types'
 
-// On web, use the browser's native EventSource (avoids the CORS preflight that
-// react-native-sse triggers via its X-Requested-With header).
-// On native, use a custom XHR-based SSE client. react-native-sse relies on
-// onreadystatechange(LOADING) which is unreliable for chunked streaming on
-// Android RN 0.86 - responseText often isn't updated until DONE. Our custom
-// client uses onprogress which fires reliably as chunks arrive, and reads
-// responseText incrementally.
+// Conditionally load the native SSE module (OkHttp EventSource).
+// On web, skip (browser EventSource is used instead).
+// On native, if the module is built, we get true streaming. If not (old build),
+// we fall back to XHR-based SSE or polling.
+let SseNative: any = null
+if (Platform.OS !== 'web') {
+  try {
+    SseNative = require('../../modules/sse-native/src').default
+  } catch {
+    // Native module not available (not built or not linked)
+  }
+}
+
+export const hasNativeSSE = SseNative !== null
+
 type SSEListener = (event: { data: string | null }) => void
 
 interface SSEConnection {
@@ -21,7 +35,66 @@ interface SSEConnection {
   close: () => void
 }
 
+// Native SSE client using OkHttp EventSource via Expo native module.
+// This gives true token-by-token streaming on Android, matching native AI
+// apps (ChatGPT, Doubao). OkHttp reads the HTTP response at the socket level
+// and fires onEvent callbacks as chunks arrive over TCP.
 class NativeSSEClient implements SSEConnection {
+  private openListeners: SSEListener[] = []
+  private messageListeners: SSEListener[] = []
+  private errorListeners: SSEListener[] = []
+  private subscriptions: Array<{ remove: () => void }> = []
+  private closed = false
+
+  constructor(url: string) {
+    this.subscriptions.push(
+      SseNative.addListener('onOpen', () => {
+        for (const cb of this.openListeners) cb({ data: null })
+      })
+    )
+    this.subscriptions.push(
+      SseNative.addListener('onMessage', (event: { data: string }) => {
+        for (const cb of this.messageListeners) cb({ data: event.data })
+      })
+    )
+    this.subscriptions.push(
+      SseNative.addListener('onError', (event: { message: string }) => {
+        if (this.closed) return
+        for (const cb of this.errorListeners) cb({ data: event.message || 'connection error' })
+      })
+    )
+    this.subscriptions.push(
+      SseNative.addListener('onClose', () => {
+        if (this.closed) return
+        for (const cb of this.errorListeners) cb({ data: 'connection closed' })
+      })
+    )
+
+    SseNative.connect(url).catch((err: any) => {
+      for (const cb of this.errorListeners) cb({ data: String(err?.message || err) })
+    })
+  }
+
+  addEventListener(type: 'open' | 'message' | 'error', listener: SSEListener): void {
+    if (type === 'open') this.openListeners.push(listener)
+    else if (type === 'message') this.messageListeners.push(listener)
+    else if (type === 'error') this.errorListeners.push(listener)
+  }
+
+  close(): void {
+    this.closed = true
+    SseNative.close().catch(() => {})
+    for (const sub of this.subscriptions) {
+      try { sub.remove() } catch { /* ignore */ }
+    }
+    this.subscriptions = []
+  }
+}
+
+// XHR-based SSE client - fallback when the native module is not available.
+// Uses onprogress + 250ms polling safety net, but responseText may not update
+// until the response completes on RN Android, making this unreliable.
+class XhrSSEClient implements SSEConnection {
   private xhr: XMLHttpRequest
   private openListeners: SSEListener[] = []
   private messageListeners: SSEListener[] = []
@@ -42,19 +115,13 @@ class NativeSSEClient implements SSEConnection {
       if (this.closed) return
       const full = this.xhr.responseText || ''
       if (full.length <= this.lastIndex) return
-
-      // First data received -> mark connection as open (if not already)
       if (!this.opened && this.xhr.status >= 200 && this.xhr.status < 400) {
         this.opened = true
         for (const cb of this.openListeners) cb({ data: null })
       }
-
       const newText = full.substring(this.lastIndex)
       this.lastIndex = full.length
       this.buffer += newText
-
-      // SSE events are separated by a blank line (\n\n or \r\n\r\n).
-      // Split on double-newline; the last piece may be incomplete, keep it buffered.
       const parts = this.buffer.split(/\r?\n\r?\n/)
       this.buffer = parts.pop() || ''
       for (const part of parts) {
@@ -64,7 +131,6 @@ class NativeSSEClient implements SSEConnection {
           if (line.startsWith('data:')) {
             data += line.slice(5).replace(/^ /, '') + '\n'
           }
-          // id: and event: lines are ignored - pi server only uses data:
         }
         if (data) {
           const payload = data.replace(/\n$/, '')
@@ -75,7 +141,7 @@ class NativeSSEClient implements SSEConnection {
 
     this.xhr.onreadystatechange = () => {
       if (this.closed) return
-      if (this.xhr.readyState === 2) { // HEADERS_RECEIVED
+      if (this.xhr.readyState === 2) {
         if (this.xhr.status >= 200 && this.xhr.status < 400) {
           if (!this.opened) {
             this.opened = true
@@ -92,7 +158,6 @@ class NativeSSEClient implements SSEConnection {
         processChunk()
       }
       if (this.xhr.readyState === 4 && !this.closed) {
-        // Connection closed by server
         for (const cb of this.errorListeners) cb({ data: 'connection closed' })
         this.closed = true
         this.cleanup()
@@ -100,33 +165,22 @@ class NativeSSEClient implements SSEConnection {
     }
 
     this.xhr.onprogress = processChunk
-
     this.xhr.onerror = () => {
       if (this.closed) return
       for (const cb of this.errorListeners) cb({ data: 'network error' })
       this.closed = true
       this.cleanup()
     }
-
     this.xhr.send()
 
-    // Safety-net poller: some RN Android versions don't fire onprogress or
-    // onreadystatechange(LOADING) reliably for chunked responses. Polling
-    // responseText every 250ms guarantees we process streamed data regardless.
     this.pollTimer = setInterval(() => {
-      if (this.closed) {
-        this.cleanup()
-        return
-      }
+      if (this.closed) { this.cleanup(); return }
       processChunk()
     }, 250)
   }
 
   private cleanup() {
-    if (this.pollTimer) {
-      clearInterval(this.pollTimer)
-      this.pollTimer = null
-    }
+    if (this.pollTimer) { clearInterval(this.pollTimer); this.pollTimer = null }
   }
 
   addEventListener(type: 'open' | 'message' | 'error', listener: SSEListener): void {
@@ -142,8 +196,14 @@ class NativeSSEClient implements SSEConnection {
   }
 }
 
+// Choose the best SSE implementation for the current platform:
+// - Web: browser EventSource (true streaming)
+// - Native with module: NativeSSEClient (OkHttp, true streaming)
+// - Native without module: XhrSSEClient (fallback, unreliable streaming)
 const SSEEventSource: any =
-  Platform.OS === 'web' ? (globalThis as any).EventSource : NativeSSEClient
+  Platform.OS === 'web'
+    ? (globalThis as any).EventSource
+    : (hasNativeSSE ? NativeSSEClient : XhrSSEClient)
 
 // When deployed on the server (web), use relative URLs (Nginx reverse proxy handles API).
 // When developing locally (Expo dev server on port 808x), use the full pi server URL.

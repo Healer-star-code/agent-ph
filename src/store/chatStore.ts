@@ -272,10 +272,10 @@ export const useChatStore = create<ChatState>((set, get) => {
       }).catch(() => { /* ignore */ })
     }
 
-    // On native, SSE doesn't work (XHR streaming unreliable). Just use the
-    // fallback title (first 15 chars of the user's message). On web, use
-    // SSE to ask the model for a short title.
-    if (Platform.OS !== 'web') {
+    // Use SSE for title generation on web or when the native SSE module
+    // (OkHttp EventSource) is available. Fall back to truncated title only
+    // on native without the module (old build).
+    if (Platform.OS !== 'web' && !api.hasNativeSSE) {
       applyTitle(fallbackTitle)
       return
     }
@@ -423,12 +423,12 @@ export const useChatStore = create<ChatState>((set, get) => {
         ? () => generateTitle(session.id, fallbackTitle)
         : undefined
 
-      if (Platform.OS !== 'web') {
-        // Native: use polling (SSE unreliable on RN Android)
+      if (Platform.OS !== 'web' && !api.hasNativeSSE) {
+        // Native without SSE module: use polling fallback
         stopPoller()
         startPollingLoop(session.id, assistantMsg.id, onDone)
       } else {
-        // Web: use SSE (browser native EventSource works reliably)
+        // Web or native with OkHttp SSE module: use true streaming
         subscribeToSession(session.id, assistantMsg.id, onDone)
       }
 
@@ -506,7 +506,7 @@ export const useChatStore = create<ChatState>((set, get) => {
         streaming: true,
       }))
 
-      if (Platform.OS !== 'web') {
+      if (Platform.OS !== 'web' && !api.hasNativeSSE) {
         stopPoller()
         startPollingLoop(currentSession.id, assistantMsg.id)
       } else {
