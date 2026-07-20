@@ -1,0 +1,7 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(curl -sL \"https://api.github.com/repos/binaryminds/react-native-sse/issues?state=all&per_page=15&sort=updated&direction=desc\" 2>/dev/null > /tmp/sse_issues.json && node -e \"const d=require\\('fs'\\).readFileSync\\('/tmp/sse_issues.json','utf8'\\);try{const i=JSON.parse\\(d\\);i.forEach\\(x=>console.log\\('#'+x.number+' ['+x.state+'] '+x.title+' \\('+x.updated_at.slice\\(0,10\\)+'\\)  '+x.html_url\\)\\);}catch\\(e\\){console.log\\('err',d.slice\\(0,300\\)\\);}\")"
+    ]
+  }
+}
