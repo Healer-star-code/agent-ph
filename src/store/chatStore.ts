@@ -259,48 +259,60 @@ export const useChatStore = create<ChatState>((set, get) => {
 
   function generateTitle(sessionId: string, fallbackTitle: string) {
     const applyTitle = (finalTitle: string) => {
+      const clean = finalTitle.trim()
+      if (!clean) return
       const cwd = get().sessions.find((s) => s.id === sessionId)?.cwd ?? ''
-      api.renameSession(sessionId, finalTitle, cwd).then(() => {
+      api.renameSession(sessionId, clean, cwd).then(() => {
         set((s) => ({
           sessions: s.sessions.map((sess) =>
-            sess.id === sessionId ? { ...sess, name: finalTitle } : sess
+            sess.id === sessionId ? { ...sess, name: clean } : sess
           ),
           currentSession: s.currentSession?.id === sessionId
-            ? { ...s.currentSession, name: finalTitle }
+            ? { ...s.currentSession, name: clean }
             : s.currentSession,
         }))
       }).catch(() => { /* ignore */ })
     }
 
+    // Always apply fallback immediately so the title isn't stuck as '新对话'
+    applyTitle(fallbackTitle)
+
     // Use SSE for title generation on web or when the native SSE module
     // (OkHttp EventSource) is available. Fall back to truncated title only
     // on native without the module (old build).
     if (Platform.OS !== 'web' && !api.hasNativeSSE) {
-      applyTitle(fallbackTitle)
       return
     }
 
     let title = ''
-    currentEventSource = api.connectSessionEvents(sessionId, (event) => {
+    let titleStarted = false
+    // Use a local variable instead of the shared currentEventSource to avoid
+    // conflicts with the main conversation's SSE connection.
+    let titleEs: { close: () => void } | null = api.connectSessionEvents(sessionId, (event) => {
+      // Ignore stale events from the previous prompt — only start accumulating
+      // when we see assistant_delta that belongs to the title prompt.
       if (event.type === 'assistant_delta') {
+        titleStarted = true
         title += event.delta
       }
-      if (event.type === 'agent_end') {
-        closeEventSource()
+      if (event.type === 'agent_end' && titleStarted) {
+        if (titleEs) { titleEs.close(); titleEs = null }
         const clean = title.trim().replace(/["""'''\n。.!！?？]/g, '').slice(0, 20)
-        applyTitle(clean || fallbackTitle)
+        if (clean) applyTitle(clean)
       }
-      if (event.type === 'error') {
-        closeEventSource()
+      if (event.type === 'error' && titleStarted) {
+        if (titleEs) { titleEs.close(); titleEs = null }
       }
     })
 
-    api.sendPrompt(sessionId, {
-      message: '请用10个字以内为以上对话取一个简短的标题，只输出标题文字，不要标点符号和解释。',
-    }).catch(() => {
-      closeEventSource()
-      applyTitle(fallbackTitle)
-    })
+    // Give the SSE connection a moment to establish before sending the prompt
+    setTimeout(() => {
+      api.sendPrompt(sessionId, {
+        message: '请用10个字以内为以上对话取一个简短的标题，只输出标题文字，不要标点符号和解释。',
+      }).catch(() => {
+        if (titleEs) { titleEs.close(); titleEs = null }
+      })
+    }, 500)
   }
 
   return {

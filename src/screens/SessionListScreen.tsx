@@ -5,6 +5,7 @@ import {
 } from 'react-native'
 import AsyncStorage from '@react-native-async-storage/async-storage'
 import { useChatStore } from '../store/chatStore'
+import { PinIcon, DotsIcon, EditIcon, TrashIcon, ChatbubbleIcon, SearchIcon } from '../components/Icons'
 import type { SessionInfo } from '../types'
 
 const PINNED_KEY = 'pinned_session_ids'
@@ -122,7 +123,7 @@ export function SessionListScreen({ onSelectSession, onNavigate }: Props) {
           </View>
           <View style={styles.info}>
             <View style={styles.titleRow}>
-              {isPinned && <Text style={styles.pinIcon}>📌</Text>}
+              {isPinned && <PinIcon size={13} color="#f59e0b" />}
               <Text style={styles.title} numberOfLines={1}>
                 {item.name || '新对话'}
               </Text>
@@ -142,7 +143,7 @@ export function SessionListScreen({ onSelectSession, onNavigate }: Props) {
           activeOpacity={0.6}
           hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
         >
-          <Text style={styles.dots}>⋯</Text>
+          <DotsIcon size={20} color="#a1a1aa" />
         </TouchableOpacity>
       </View>
     )
@@ -197,8 +198,9 @@ export function SessionListScreen({ onSelectSession, onNavigate }: Props) {
               onPress={() => actionSession && togglePin(actionSession.id)}
               activeOpacity={0.7}
             >
+              <PinIcon size={18} color="#18181b" />
               <Text style={styles.actionBtnText}>
-                {actionSessionPinned ? '📌  取消顶置' : '📌  顶置'}
+                {actionSessionPinned ? '取消顶置' : '顶置'}
               </Text>
             </TouchableOpacity>
             <TouchableOpacity
@@ -206,15 +208,17 @@ export function SessionListScreen({ onSelectSession, onNavigate }: Props) {
               onPress={() => actionSession && startRename(actionSession)}
               activeOpacity={0.7}
             >
-              <Text style={styles.actionBtnText}>✏️  重命名</Text>
+              <EditIcon size={18} color="#18181b" />
+              <Text style={styles.actionBtnText}>重命名</Text>
             </TouchableOpacity>
             <TouchableOpacity
               style={styles.actionBtn}
               onPress={() => actionSession && setDefault(actionSession.id)}
               activeOpacity={0.7}
             >
+              <ChatbubbleIcon size={18} color="#18181b" />
               <Text style={styles.actionBtnText}>
-                {actionSessionDefault ? '💬  取消默认会话' : '💬  设为默认聊天框'}
+                {actionSessionDefault ? '取消默认会话' : '设为默认聊天框'}
               </Text>
             </TouchableOpacity>
             <TouchableOpacity
@@ -227,7 +231,8 @@ export function SessionListScreen({ onSelectSession, onNavigate }: Props) {
               }}
               activeOpacity={0.7}
             >
-              <Text style={styles.deleteBtnText}>🗑  删除</Text>
+              <TrashIcon size={18} color="#ef4444" />
+              <Text style={styles.deleteBtnText}>删除</Text>
             </TouchableOpacity>
             <TouchableOpacity
               style={[styles.actionBtn, styles.cancelBtn]}
@@ -406,9 +411,9 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1, borderBottomColor: '#f0f0f0',
   },
   actionBtn: {
-    paddingVertical: 16, paddingHorizontal: 16,
+    flexDirection: 'row', alignItems: 'center', gap: 12,
+    paddingVertical: 16, paddingHorizontal: 20,
     borderBottomWidth: 1, borderBottomColor: '#f5f5f5',
-    alignItems: 'center',
   },
   actionBtnText: {
     fontSize: 16, color: '#18181b',

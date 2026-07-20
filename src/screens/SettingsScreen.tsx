@@ -89,7 +89,7 @@ export function SettingsScreen() {
 
         <View style={styles.row}>
           <Text style={styles.label}>版本号</Text>
-          <Text style={styles.value}>v1.0.0</Text>
+          <Text style={styles.value}>v1.0.3</Text>
         </View>
       </View>
 

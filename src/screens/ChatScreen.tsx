@@ -8,6 +8,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import * as ImagePicker from 'expo-image-picker'
 import * as DocumentPicker from 'expo-document-picker'
 import * as FileSystem from 'expo-file-system'
+import { Audio } from 'expo-av'
 import * as XLSX from 'xlsx'
 import mammoth from 'mammoth'
 import { useChatStore, type ImageInput } from '../store/chatStore'
@@ -15,6 +16,7 @@ import { UserBubble, AssistantMessage } from '../components/ChatBubble'
 import { PermissionBar } from '../components/PermissionBar'
 import { AppIcon } from '../components/AppIcon'
 import { SendIcon } from '../components/SendIcon'
+import { PlusCircleIcon, MicIcon, MicFillIcon, StopIcon, ImageIcon, FileIcon, CloseIcon, ArrowDownIcon } from '../components/Icons'
 import { XiaojinLogo } from '../components/XiaojinLogo'
 import { getUploadUrl } from '../api/piApi'
 import { parsePdf } from './parsePdf'
@@ -28,6 +30,7 @@ interface FilePreview {
   name: string
   mimeType: string
   previewUrl: string
+  uri?: string
 }
 
 async function readAsBase64(uri: string): Promise<string> {
@@ -71,8 +74,14 @@ export function ChatScreen({ onNavigate }: Props) {
   const [input, setInput] = useState('')
   const [filePreviews, setFilePreviews] = useState<FilePreview[]>([])
   const [uploading, setUploading] = useState(false)
+  const [uploadError, setUploadError] = useState<string | null>(null)
   const [showAttachMenu, setShowAttachMenu] = useState(false)
   const [listening, setListening] = useState(false)
+  const [voiceMode, setVoiceMode] = useState(false)
+  const [recording, setRecording] = useState(false)
+  const [recordingSecs, setRecordingSecs] = useState(0)
+  const recordingRef = useRef<Audio.Recording | null>(null)
+  const recordingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const fileDataRef = useRef<string[]>([])
   const flatListRef = useRef<FlatList<Message>>(null)
   const inputRef = useRef<TextInput>(null)
@@ -103,7 +112,7 @@ export function ChatScreen({ onNavigate }: Props) {
     const hideEvt = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide'
     const showSub = Keyboard.addListener(showEvt, (e) => {
       Animated.timing(keyboardHeight, {
-        toValue: Math.max(e.endCoordinates.height - insets.bottom, 0),
+        toValue: Math.max(e.endCoordinates.height - insets.bottom + 6, 0),
         duration: Platform.OS === 'ios' ? 250 : 0,
         useNativeDriver: false,
       }).start()
@@ -179,6 +188,86 @@ export function ChatScreen({ onNavigate }: Props) {
     }
   }
 
+  async function ensureMicPermission(): Promise<boolean> {
+    const { status } = await Audio.requestPermissionsAsync()
+    return status === 'granted'
+  }
+
+  async function startVoiceRecording() {
+    if (recording) return
+    const granted = await ensureMicPermission()
+    if (!granted) {
+      setUploadError('麦克风权限被拒绝，请在设置中开启')
+      return
+    }
+    try {
+      await Audio.setAudioModeAsync({
+        allowsRecordingIOS: true,
+        playsInSilentModeIOS: true,
+      })
+      const rec = new Audio.Recording()
+      await rec.prepareToRecordAsync(Audio.RecordingOptionsPresets.HIGH_QUALITY)
+      await rec.startAsync()
+      recordingRef.current = rec
+      setRecording(true)
+      setRecordingSecs(0)
+      recordingTimerRef.current = setInterval(() => {
+        setRecordingSecs((s) => s + 1)
+      }, 1000)
+    } catch (e) {
+      setUploadError(`录音启动失败: ${e instanceof Error ? e.message : '未知错误'}`)
+    }
+  }
+
+  async function stopVoiceRecording(send: boolean) {
+    if (recordingTimerRef.current) {
+      clearInterval(recordingTimerRef.current)
+      recordingTimerRef.current = null
+    }
+    setRecording(false)
+    const rec = recordingRef.current
+    recordingRef.current = null
+    if (!rec) return
+    try {
+      await rec.stopAndUnloadAsync()
+      if (send) {
+        const uri = rec.getURI()
+        if (uri) {
+          const data = await readAsBase64(uri)
+          // Upload the audio file, then send as a voice message
+          try {
+            const blob = Platform.OS === 'web'
+              ? await fetch(uri).then((r) => r.blob())
+              : null
+            const response = await fetch(getUploadUrl(), {
+              method: 'POST',
+              headers: { 'X-Filename': encodeURIComponent(`voice-${Date.now()}.m4a`), 'Content-Type': 'application/octet-stream' },
+              body: blob || base64ToArrayBuffer(data),
+            })
+            if (response.ok) {
+              const result = await response.json()
+              await sendMessage(`[用户发送了语音消息，文件路径：${result.path}]\n请听这段语音并用中文回复。`)
+            } else {
+              setUploadError('语音上传失败')
+            }
+          } catch {
+            setUploadError('语音发送失败，请重试')
+          }
+        }
+      }
+    } catch { /* ignore */ }
+    await Audio.setAudioModeAsync({ allowsRecordingIOS: false })
+  }
+
+  useEffect(() => {
+    return () => {
+      if (recordingTimerRef.current) clearInterval(recordingTimerRef.current)
+      if (recordingRef.current) {
+        try { recordingRef.current.stopAndUnloadAsync() } catch { /* ignore */ }
+      }
+    }
+  }, [])
+
   async function handlePickImage() {
     setShowAttachMenu(false)
     const result = await ImagePicker.launchImageLibraryAsync({
@@ -204,6 +293,7 @@ export function ChatScreen({ onNavigate }: Props) {
 
   async function handlePickDocument() {
     setShowAttachMenu(false)
+    setUploadError(null)
     const result = await DocumentPicker.getDocumentAsync({
       type: '*/*',
       copyToCacheDirectory: true,
@@ -220,8 +310,11 @@ export function ChatScreen({ onNavigate }: Props) {
             name: asset.name,
             mimeType: mime,
             previewUrl: mime.startsWith('image/') ? `data:${mime};base64,${data}` : '',
+            uri: asset.uri,
           }])
-        } catch { /* skip */ }
+        } catch (e) {
+          setUploadError(`无法读取文件 ${asset.name}: ${e instanceof Error ? e.message : '未知错误'}`)
+        }
       }
     } finally { setUploading(false) }
   }
@@ -236,6 +329,7 @@ export function ChatScreen({ onNavigate }: Props) {
     if (!text && filePreviews.length === 0) return
 
     setUploading(true)
+    setUploadError(null)
     const images: ImageInput[] = []
     const textParts: string[] = []
     const fileNames: string[] = []
@@ -250,45 +344,59 @@ export function ChatScreen({ onNavigate }: Props) {
         continue
       }
 
+      let uploaded = false
+      // Try uploading via the upload server
       try {
-        const arrayBuffer = base64ToArrayBuffer(data)
+        const body: BodyInit = f.uri
+          ? await fetch(f.uri).then((r) => r.blob())
+          : base64ToArrayBuffer(data)
         const response = await fetch(getUploadUrl(), {
           method: 'POST',
-          headers: { 'X-Filename': f.name, 'Content-Type': 'application/octet-stream' },
-          body: arrayBuffer,
+          headers: { 'X-Filename': encodeURIComponent(f.name), 'Content-Type': 'application/octet-stream' },
+          body,
         })
         if (response.ok) {
           const result = await response.json()
           textParts.push(`[用户上传了文件：${f.name}，文件路径：${result.path}]\n请直接读取这个文件并用对应skill处理。`)
-        } else {
-          throw new Error('upload failed')
+          uploaded = true
         }
       } catch {
+        // Fall through to local parsing
+      }
+
+      if (!uploaded) {
+        // Try local parsing as fallback
         try {
           const ext = f.name.split('.').pop()?.toLowerCase() ?? ''
           if (ext === 'docx') {
             const result = await mammoth.extractRawText({ arrayBuffer: base64ToArrayBuffer(data) })
             textParts.push(`[文件：${f.name}]\n${result.value}`)
+            uploaded = true
           } else if (ext === 'xlsx' || ext === 'xls') {
             const wb = XLSX.read(base64ToArrayBuffer(data), { type: 'array' })
             const sheetsText = wb.SheetNames.map((name: string) => `[工作表：${name}]\n${XLSX.utils.sheet_to_csv(wb.Sheets[name])}`).join('\n\n')
             textParts.push(`[文件：${f.name}]\n${sheetsText}`)
+            uploaded = true
           } else if (ext === 'pdf') {
             const pdfText = await parsePdf(base64ToArrayBuffer(data))
             textParts.push(`[文件：${f.name}]\n${pdfText}`)
-          } else {
-            fileNames.push(f.name)
+            uploaded = true
           }
         } catch {
-          fileNames.push(f.name)
+          // Fall through to filename only
         }
+      }
+
+      if (!uploaded) {
+        fileNames.push(f.name)
       }
     }
 
     setUploading(false)
 
     if (fileNames.length > 0) {
-      textParts.push(`[用户上传了文件：${fileNames.join('、')}]`)
+      textParts.push(`[用户上传了文件：${fileNames.join('、')}，但文件上传失败，请告知用户手动复制内容]`)
+      setUploadError(`文件 ${fileNames.join('、')} 上传失败，请尝试复制内容到输入框`)
     }
 
     const finalText = [text, ...textParts].filter(Boolean).join('\n\n')
@@ -335,8 +443,8 @@ export function ChatScreen({ onNavigate }: Props) {
           <Text style={styles.emptyTitle}>你好，我是超级小金</Text>
           <Text style={styles.emptyText}>给超级小金发消息，开始你的对话</Text>
           <View style={styles.emptyPrompts}>
-            {['📝 帮我写教案', '💻 审查代码', '📄 总结论文', '📅 课程规划'].map((p) => (
-              <TouchableOpacity key={p} style={styles.emptyPromptBtn} onPress={() => setInput(p.slice(2).trim())} activeOpacity={0.7}>
+            {['帮我写教案', '审查代码', '总结论文', '课程规划'].map((p) => (
+              <TouchableOpacity key={p} style={styles.emptyPromptBtn} onPress={() => setInput(p)} activeOpacity={0.7}>
                 <Text style={styles.emptyPromptText}>{p}</Text>
               </TouchableOpacity>
             ))}
@@ -366,7 +474,8 @@ export function ChatScreen({ onNavigate }: Props) {
           />
           {showScrollBottom && (
             <TouchableOpacity style={styles.scrollBottomBtn} onPress={scrollToBottom} activeOpacity={0.8}>
-              <Text style={styles.scrollBottomText}>↓ 回到底部</Text>
+              <ArrowDownIcon size={16} color="#3354d6" />
+              <Text style={styles.scrollBottomText}>回到底部</Text>
             </TouchableOpacity>
           )}
         </View>
@@ -389,6 +498,15 @@ export function ChatScreen({ onNavigate }: Props) {
         </View>
       )}
 
+      {uploadError && (
+        <View style={styles.uploadErrorBar}>
+          <Text style={styles.uploadErrorText}>{uploadError}</Text>
+          <TouchableOpacity onPress={() => setUploadError(null)} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+            <CloseIcon size={16} color="#dc2626" />
+          </TouchableOpacity>
+        </View>
+      )}
+
       {filePreviews.length > 0 && (
         <View style={styles.filePreviewBar}>
           {filePreviews.map((file, idx) => (
@@ -406,7 +524,7 @@ export function ChatScreen({ onNavigate }: Props) {
                 onPress={() => removeFile(idx)}
                 activeOpacity={0.7}
               >
-                <Text style={styles.fileRemoveText}>✕</Text>
+                <CloseIcon size={11} color="#fff" />
               </TouchableOpacity>
             </View>
           ))}
@@ -422,33 +540,62 @@ export function ChatScreen({ onNavigate }: Props) {
 
       <View style={styles.inputBar}>
         <TouchableOpacity style={styles.iconBtn} onPress={() => setShowAttachMenu(true)} activeOpacity={0.7} disabled={uploading}>
-          <AppIcon name="attach" size={20} color={uploading ? '#d4d4d8' : '#71717a'} />
+          <PlusCircleIcon size={22} color={uploading ? '#d4d4d8' : '#71717a'} />
         </TouchableOpacity>
-        <TextInput
-          ref={inputRef}
-          style={styles.input}
-          placeholder={listening ? '正在聆听...' : '给超级小金发消息...'}
-          placeholderTextColor="#a1a1aa"
-          value={input}
-          onChangeText={(t) => { setInput(t); if (listening) stopListening() }}
-          multiline
-          maxLength={2000}
-        />
+        {voiceMode ? (
+          <Pressable
+            style={[
+              styles.voiceBtn,
+              recording && styles.voiceBtnRecording,
+            ]}
+            onPressIn={startVoiceRecording}
+            onPressOut={() => stopVoiceRecording(true)}
+            disabled={streaming}
+          >
+            {recording ? (
+              <>
+                <View style={styles.recordingDot} />
+                <Text style={styles.voiceBtnText}>
+                  松开发送 {recordingSecs}s
+                </Text>
+              </>
+            ) : (
+              <>
+                <MicIcon size={20} color="#3354d6" />
+                <Text style={styles.voiceBtnText}>按住说话</Text>
+              </>
+            )}
+          </Pressable>
+        ) : (
+          <TextInput
+            ref={inputRef}
+            style={styles.input}
+            placeholder={listening ? '正在聆听...' : '给超级小金发消息...'}
+            placeholderTextColor="#a1a1aa"
+            value={input}
+            onChangeText={(t) => { setInput(t); if (listening) stopListening() }}
+            multiline
+            maxLength={2000}
+          />
+        )}
         {streaming ? (
           <TouchableOpacity style={styles.stopBtn} onPress={stopGeneration} activeOpacity={0.7}>
-            <View style={styles.stopIcon} />
+            <StopIcon size={18} color="#fff" />
           </TouchableOpacity>
-        ) : hasInput ? (
+        ) : hasInput && !voiceMode ? (
           <TouchableOpacity style={styles.sendBtn} onPress={handleSend} activeOpacity={0.7}>
-            <SendIcon />
+            <SendIcon size={20} />
           </TouchableOpacity>
         ) : (
           <TouchableOpacity
-            style={[styles.iconBtn, listening && styles.micActiveBtn]}
-            onPress={toggleMic}
+            style={[styles.iconBtn, voiceMode && styles.micActiveBtn, listening && styles.micActiveBtn]}
+            onPress={() => {
+              if (listening) { stopListening(); return }
+              setVoiceMode((v) => !v)
+            }}
             activeOpacity={0.7}
           >
-            <Text style={[styles.micIcon, listening && styles.micIconActive]}>🎤</Text>
+            {voiceMode ? <MicFillIcon size={20} /> : listening ? <MicFillIcon size={20} /> : <MicIcon size={20} color="#71717a" />}
           </TouchableOpacity>
         )}
       </View>
@@ -456,11 +603,17 @@ export function ChatScreen({ onNavigate }: Props) {
       <Modal visible={showAttachMenu} transparent animationType="slide" onRequestClose={() => setShowAttachMenu(false)}>
         <Pressable style={styles.overlay} onPress={() => setShowAttachMenu(false)}>
           <View style={styles.actionSheet}>
-            <TouchableOpacity style={styles.actionBtn} onPress={handlePickImage} activeOpacity={0.7}>
-              <Text style={styles.actionBtnText}>📷  选择图片</Text>
+            <TouchableOpacity style={styles.attachMenuItem} onPress={handlePickImage} activeOpacity={0.7}>
+              <View style={[styles.attachMenuIcon, { backgroundColor: '#eff6ff' }]}>
+                <ImageIcon size={22} color="#3354d6" />
+              </View>
+              <Text style={styles.attachMenuText}>选择图片</Text>
             </TouchableOpacity>
-            <TouchableOpacity style={styles.actionBtn} onPress={handlePickDocument} activeOpacity={0.7}>
-              <Text style={styles.actionBtnText}>📄  选择文件 (Word/PPT/PDF...)</Text>
+            <TouchableOpacity style={styles.attachMenuItem} onPress={handlePickDocument} activeOpacity={0.7}>
+              <View style={[styles.attachMenuIcon, { backgroundColor: '#f0fdf4' }]}>
+                <FileIcon size={22} color="#16a34a" />
+              </View>
+              <Text style={styles.attachMenuText}>选择文件 (Word/PPT/PDF...)</Text>
             </TouchableOpacity>
             <TouchableOpacity style={[styles.actionBtn, styles.cancelBtn]} onPress={() => setShowAttachMenu(false)} activeOpacity={0.7}>
               <Text style={styles.cancelBtnText}>取消</Text>
@@ -488,6 +641,9 @@ const styles = StyleSheet.create({
     position: 'absolute',
     bottom: 12,
     alignSelf: 'center',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
     paddingHorizontal: 14,
     paddingVertical: 7,
     borderRadius: 16,
@@ -504,6 +660,8 @@ const styles = StyleSheet.create({
   permissionWrap: { paddingHorizontal: 16, paddingBottom: 8, backgroundColor: '#f7f7f8' },
   uploadingBar: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 16, paddingVertical: 8, backgroundColor: '#fff' },
   uploadingText: { fontSize: 13, color: '#3354d6' },
+  uploadErrorBar: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8, paddingHorizontal: 16, paddingVertical: 8, backgroundColor: '#fef2f2' },
+  uploadErrorText: { fontSize: 13, color: '#dc2626', flex: 1 },
   filePreviewBar: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingHorizontal: 14, paddingVertical: 8, backgroundColor: '#fff' },
   filePreviewItem: { position: 'relative' },
   imageThumb: { width: 60, height: 60, borderRadius: 8 },
@@ -518,6 +676,15 @@ const styles = StyleSheet.create({
   inputBar: { flexDirection: 'row', alignItems: 'flex-end', paddingHorizontal: 12, paddingTop: 8, paddingBottom: 8, gap: 8, backgroundColor: '#fff', borderTopWidth: 1, borderTopColor: '#f0f0f0' },
   iconBtn: { width: 40, height: 40, borderRadius: 20, backgroundColor: '#f4f4f5', alignItems: 'center', justifyContent: 'center' },
   input: { flex: 1, minHeight: 40, maxHeight: 120, paddingHorizontal: 14, paddingVertical: 9, borderWidth: 1, borderColor: '#e4e4e7', borderRadius: 20, fontSize: 15, backgroundColor: '#f7f7f8', lineHeight: 22, color: '#18181b' },
+  voiceBtn: {
+    flex: 1, minHeight: 40, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8,
+    borderWidth: 1, borderColor: '#e4e4e7', borderRadius: 20, backgroundColor: '#f7f7f8',
+  },
+  voiceBtnRecording: {
+    backgroundColor: '#fef2f2', borderColor: '#ef4444',
+  },
+  voiceBtnText: { fontSize: 15, color: '#3354d6', fontWeight: '500' },
+  recordingDot: { width: 10, height: 10, borderRadius: 5, backgroundColor: '#ef4444' },
   sendBtn: { width: 40, height: 40, borderRadius: 20, backgroundColor: '#3354d6', alignItems: 'center', justifyContent: 'center' },
   stopBtn: { width: 40, height: 40, borderRadius: 20, backgroundColor: '#ef4444', alignItems: 'center', justifyContent: 'center' },
   stopIcon: { width: 14, height: 14, borderRadius: 3, backgroundColor: '#fff' },
@@ -526,6 +693,16 @@ const styles = StyleSheet.create({
   micIconActive: { fontSize: 18 },
   overlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.4)', justifyContent: 'flex-end' },
   actionSheet: { backgroundColor: '#fff', borderRadius: 16, marginHorizontal: 12, marginBottom: 28, overflow: 'hidden' },
+  attachMenuItem: {
+    flexDirection: 'row', alignItems: 'center', gap: 14,
+    paddingVertical: 16, paddingHorizontal: 20,
+    borderBottomWidth: 1, borderBottomColor: '#f5f5f5',
+  },
+  attachMenuIcon: {
+    width: 40, height: 40, borderRadius: 12,
+    alignItems: 'center', justifyContent: 'center',
+  },
+  attachMenuText: { fontSize: 16, color: '#18181b', fontWeight: '500' },
   actionBtn: { paddingVertical: 16, paddingHorizontal: 16, borderBottomWidth: 1, borderBottomColor: '#f5f5f5', alignItems: 'center' },
   actionBtnText: { fontSize: 16, color: '#18181b' },
   cancelBtn: { marginTop: 8, borderTopWidth: 8, borderTopColor: '#f4f4f5', borderBottomWidth: 0 },

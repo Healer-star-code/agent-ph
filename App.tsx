@@ -173,7 +173,9 @@ const styles = StyleSheet.create({
     color: '#3354d6',
   },
   newChatBtnWrap: {
-    paddingHorizontal: 10,
+    paddingHorizontal: 12,
+    width: undefined,
+    flexDirection: 'row',
   },
   headerTitle: {
     flex: 1,

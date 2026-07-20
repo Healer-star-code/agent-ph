@@ -1,19 +1,8 @@
 import React from 'react'
-import { View } from 'react-native'
+import { SvgSendIcon } from './Icons'
 
-interface Props { color?: string }
+interface Props { color?: string; size?: number }
 
-export function SendIcon({ color = '#fff' }: Props) {
-  return (
-    <View style={{
-      width: 0, height: 0,
-      borderTopWidth: 7,
-      borderBottomWidth: 7,
-      borderLeftWidth: 13,
-      borderTopColor: 'transparent',
-      borderBottomColor: 'transparent',
-      borderLeftColor: color,
-      marginLeft: 4,
-    }} />
-  )
+export function SendIcon({ color = '#fff', size = 22 }: Props) {
+  return <SvgSendIcon size={size} color={color} />
 }

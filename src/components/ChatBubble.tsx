@@ -5,6 +5,7 @@ import type { Message } from '../types'
 import { MarkdownText } from './MarkdownText'
 import { ThinkingPanel } from './ThinkingPanel'
 import { ToolCard } from './ToolCard'
+import { CopyIcon, CheckIcon, RefreshIcon } from './Icons'
 
 function formatTime(ts: string): string {
   try {
@@ -109,11 +110,15 @@ export function AssistantMessage({ message, isStreaming, showRegenerate, onRegen
       {!isStreaming && hasContent && (
         <View style={styles.footer}>
           <TouchableOpacity onPress={handleCopy} style={styles.actionBtn} activeOpacity={0.7}>
-            <Text style={styles.actionBtnText}>{copied ? '✓ 已复制' : '复制'}</Text>
+            {copied ? <CheckIcon size={14} color="#16a34a" /> : <CopyIcon size={14} color="#a1a1aa" />}
+            <Text style={[styles.actionBtnText, copied && { color: '#16a34a' }]}>
+              {copied ? '已复制' : '复制'}
+            </Text>
           </TouchableOpacity>
           {showRegenerate && onRegenerate && (
             <TouchableOpacity onPress={onRegenerate} style={styles.actionBtn} activeOpacity={0.7}>
-              <Text style={styles.actionBtnText}>🔄 重新生成</Text>
+              <RefreshIcon size={14} color="#a1a1aa" />
+              <Text style={styles.actionBtnText}>重新生成</Text>
             </TouchableOpacity>
           )}
           {message.timestamp && (
@@ -176,9 +181,7 @@ const styles = StyleSheet.create({
     marginBottom: 16,
   },
   contentWrap: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    alignItems: 'flex-start',
+    width: '100%',
   },
   cursor: {
     fontSize: 16,
@@ -197,6 +200,7 @@ const styles = StyleSheet.create({
     marginTop: 6,
   },
   actionBtn: {
+    flexDirection: 'row', alignItems: 'center', gap: 4,
     paddingVertical: 3,
     paddingHorizontal: 8,
     borderRadius: 4,
